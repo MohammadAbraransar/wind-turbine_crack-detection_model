@@ -1,0 +1,10 @@
+# Raspberry Pi 4B Rover Dependencies
+# Note: picamera2 and python3-libcamera are best installed via apt on Raspberry Pi OS:
+#   sudo apt-get install -y python3-picamera2 python3-libcamera
+Flask>=3.0.0
+requests>=2.32.3
+python-dotenv>=1.0.1
+adafruit-blinka>=8.40.0
+adafruit-circuitpython-pca9685>=3.4.15
+gunicorn>=23.0.0
+psutil>=6.0.0

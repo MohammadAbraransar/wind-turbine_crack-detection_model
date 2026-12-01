@@ -1,0 +1,4 @@
+# External GPU Machine Requirements (Install CUDA-matched PyTorch first, then this file)
+-r requirements.txt
+tensorboard>=2.18.0
+onnxscript>=0.1.0

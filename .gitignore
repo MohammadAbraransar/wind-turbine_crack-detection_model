@@ -1,0 +1,40 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Virtual environments
+.venv/
+venv/
+
+# External SSD / Local Storage & Large Artifacts
+ssd_storage/
+datasets/data/
+checkpoints/
+models/
+exports/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+logs/
+*.log
+
+# Frontend
+dashboard/node_modules/
+dashboard/dist/
+
+# Packaging
+*.zip
+dist/
+build/
