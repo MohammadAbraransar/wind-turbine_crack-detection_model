@@ -13,6 +13,7 @@ venv/
 
 # External SSD / Local Storage & Large Artifacts
 ssd_storage/
+dataset/
 datasets/data/
 checkpoints/
 models/
