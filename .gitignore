@@ -1,9 +1,11 @@
 # Environment & Secrets
 .env
+docs/.env
 .env.local
 .env.*.local
 *SECRETS*.docx
 *secrets*.docx
+docs/shashi.docx
 
 # Virtual environments
 .venv/

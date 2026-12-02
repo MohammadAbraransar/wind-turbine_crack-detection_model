@@ -16,6 +16,7 @@ import numpy as np
 import requests
 import torch
 
+from datasets.preprocess import apply_interior_clahe
 from datasets.taxonomy import CANONICAL_CLASSES
 from inference_service.severity import assess_preliminary_severity
 from inference_service.tracker import DefectTracker
@@ -60,12 +61,14 @@ class ModelPredictor:
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.model.to(self.device).eval()
 
-    def predict_frame(self, frame_bgr: np.ndarray) -> Dict[str, Any]:
+    def predict_frame(self, frame_bgr: np.ndarray, interior_clahe: bool = True) -> Dict[str, Any]:
         """Run inference on a single BGR frame, returning detections + overlay BGR image."""
         t0 = time.perf_counter()
         orig_h, orig_w = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (self.image_size, self.image_size), interpolation=cv2.INTER_LINEAR)
+        resized_bgr = cv2.resize(frame_bgr, (self.image_size, self.image_size), interpolation=cv2.INTER_LINEAR)
+        if interior_clahe:
+            resized_bgr = apply_interior_clahe(resized_bgr)
+        resized = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
         tensor = torch.from_numpy(resized.astype(np.float32) / 255.0).permute(2, 0, 1)
 
         detections: List[Dict[str, Any]] = []

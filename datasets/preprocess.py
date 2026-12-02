@@ -49,12 +49,23 @@ def resize_with_letterbox(
     return padded, scale, (left, top)
 
 
+def apply_interior_clahe(image_bgr: np.ndarray, clip_limit: float = 2.0) -> np.ndarray:
+    """Enhance local contrast of hairline cracks under uneven internal rover LED lighting."""
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_ch)
+    merged = cv2.merge((l_eq, a_ch, b_ch))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+
 def augment_blade_image(
     image_bgr: np.ndarray,
     bboxes_xyxy: Optional[List[List[float]]] = None,
     seed: Optional[int] = None,
+    interior_lighting: bool = True,
 ) -> Tuple[np.ndarray, List[List[float]]]:
-    """Physically plausible wind-turbine surface augmentations (preserves geometry)."""
+    """Physically plausible wind-turbine blade & interior-cavity augmentations (preserves geometry)."""
     rng = random.Random(seed)
     np_rng = np.random.default_rng(seed)
     img = image_bgr.copy()
@@ -66,17 +77,27 @@ def augment_blade_image(
         img = cv2.flip(img, 1)
         boxes = [[w - b[2], b[1], w - b[0], b[3]] for b in boxes]
 
-    # Brightness / contrast jitter
-    alpha = rng.uniform(0.85, 1.15)
-    beta = rng.uniform(-18.0, 18.0)
+    # Interior rover LED / low-light radial vignetting & shadow falloff
+    if interior_lighting and rng.random() < 0.55:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        cx = rng.uniform(0.25 * w, 0.75 * w)
+        cy = rng.uniform(0.25 * h, 0.75 * h)
+        sigma = rng.uniform(0.45, 0.95) * max(w, h)
+        dist2 = ((xx - cx) ** 2 + (yy - cy) ** 2) / max(1.0, 2.0 * sigma * sigma)
+        beam = rng.uniform(0.45, 0.85) + (1.0 - rng.uniform(0.45, 0.85)) * np.exp(-dist2)
+        img = np.clip(img.astype(np.float32) * beam[..., None], 0, 255).astype(np.uint8)
+
+    # Brightness / contrast jitter (simulates dark interior cavity vs close LED illumination)
+    alpha = rng.uniform(0.75, 1.25)
+    beta = rng.uniform(-28.0, 22.0)
     img = np.clip(img.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
 
     # Mild sensor noise
     if rng.random() < 0.35:
-        noise = np_rng.normal(0.0, 4.5, size=img.shape).astype(np.float32)
+        noise = np_rng.normal(0.0, 5.0, size=img.shape).astype(np.float32)
         img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
-    # Mild motion/defocus blur (simulates drone/rover focus variation)
+    # Mild motion/defocus blur (simulates rover travel / AF settling)
     if rng.random() < 0.25:
         img = cv2.GaussianBlur(img, (3, 3), sigmaX=0.6)
 
@@ -188,3 +209,117 @@ def materialize_splits(
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return out_file
+
+
+def tile_high_res_records(
+    records: List[Dict[str, Any]],
+    tiles_output_dir: Path,
+    tile_size: int = 640,
+    overlap: float = 0.15,
+    min_box_px: float = 4.0,
+    max_empty_tile_ratio: float = 0.25,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Slice ultra-high-resolution drone images into overlapping tiles without losing hairline cracks.
+
+    Preserves parent `group_id` on every generated tile so train/val/test splits remain leak-free.
+    """
+    tiles_output_dir = Path(tiles_output_dir)
+    tiles_output_dir.mkdir(parents=True, exist_ok=True)
+    stride = max(64, int(round(tile_size * (1.0 - overlap))))
+    rng = random.Random(seed)
+    tiled_records: List[Dict[str, Any]] = []
+
+    for rec in records:
+        img_path = Path(rec["image_path"])
+        if not img_path.is_file():
+            continue
+        w = int(rec.get("width", 0))
+        h = int(rec.get("height", 0))
+        # Images already at or below tile_size * 1.25 do not need tiling
+        if w <= int(tile_size * 1.25) and h <= int(tile_size * 1.25):
+            tiled_records.append(rec)
+            continue
+
+        img_bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            continue
+        ih, iw = img_bgr.shape[:2]
+        anns = rec.get("annotations", [])
+        parent_gid = rec.get("group_id") or img_path.stem
+
+        xs = list(range(0, max(1, iw - tile_size + 1), stride))
+        if xs[-1] + tile_size < iw:
+            xs.append(max(0, iw - tile_size))
+        ys = list(range(0, max(1, ih - tile_size + 1), stride))
+        if ys[-1] + tile_size < ih:
+            ys.append(max(0, ih - tile_size))
+
+        pos_tiles: List[Tuple[int, int, List[Dict[str, Any]]]] = []
+        empty_tiles: List[Tuple[int, int]] = []
+
+        for ty in ys:
+            for tx in xs:
+                tx2 = min(iw, tx + tile_size)
+                ty2 = min(ih, ty + tile_size)
+                tile_anns: List[Dict[str, Any]] = []
+                for ann in anns:
+                    bx1, by1, bx2, by2 = ann["bbox_xyxy"]
+                    ix1 = max(float(tx), bx1)
+                    iy1 = max(float(ty), by1)
+                    ix2 = min(float(tx2), bx2)
+                    iy2 = min(float(ty2), by2)
+                    if (ix2 - ix1) >= min_box_px and (iy2 - iy1) >= min_box_px:
+                        new_ann: Dict[str, Any] = {
+                            "class_name": ann["class_name"],
+                            "class_id": ann["class_id"],
+                            "bbox_xyxy": [ix1 - tx, iy1 - ty, ix2 - tx, iy2 - ty],
+                        }
+                        if ann.get("polygon"):
+                            clipped_poly = [
+                                [min(float(tx2 - tx), max(0.0, px - tx)), min(float(ty2 - ty), max(0.0, py - ty))]
+                                for px, py in ann["polygon"]
+                            ]
+                            new_ann["polygon"] = clipped_poly
+                        tile_anns.append(new_ann)
+                if tile_anns:
+                    pos_tiles.append((tx, ty, tile_anns))
+                else:
+                    empty_tiles.append((tx, ty))
+
+        max_empty = max(1, int(round(len(pos_tiles) * max_empty_tile_ratio))) if pos_tiles else 2
+        if len(empty_tiles) > max_empty:
+            empty_tiles = rng.sample(empty_tiles, max_empty)
+
+        chosen = pos_tiles + [(tx, ty, []) for tx, ty in empty_tiles]
+        for tx, ty, tile_anns in chosen:
+            tx2 = min(iw, tx + tile_size)
+            ty2 = min(ih, ty + tile_size)
+            crop = img_bgr[ty:ty2, tx:tx2]
+            if crop.shape[0] != tile_size or crop.shape[1] != tile_size:
+                crop = cv2.copyMakeBorder(
+                    crop,
+                    0,
+                    max(0, tile_size - crop.shape[0]),
+                    0,
+                    max(0, tile_size - crop.shape[1]),
+                    cv2.BORDER_CONSTANT,
+                    value=(114, 114, 114),
+                )
+            tile_name = f"{img_path.stem}_x{tx}_y{ty}.jpg"
+            tile_path = tiles_output_dir / tile_name
+            if not tile_path.exists():
+                cv2.imwrite(str(tile_path), crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            tiled_records.append(
+                {
+                    "file_name": tile_name,
+                    "image_path": str(tile_path),
+                    "width": tile_size,
+                    "height": tile_size,
+                    "group_id": parent_gid,
+                    "source_type": rec.get("source_type", "real_drone_inspection"),
+                    "annotations": tile_anns,
+                }
+            )
+
+    return tiled_records

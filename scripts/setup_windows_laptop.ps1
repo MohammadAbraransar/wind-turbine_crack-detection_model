@@ -32,4 +32,6 @@ if (-not (Test-Path ".env")) {
 }
 
 & ".\.venv\Scripts\python.exe" scripts/verify_hardware.py --storage-root "$StorageRoot"
+$env:PYTHONPATH = $ProjectRoot
+& ".\.venv\Scripts\alembic.exe" upgrade head
 Write-Host "Setup complete. Start backend with: .\.venv\Scripts\python.exe -m backend.main"

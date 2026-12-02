@@ -6,6 +6,10 @@ import cv2
 import numpy as np
 import torch
 
+from fastapi.testclient import TestClient
+
+from config.settings import AppSettings
+from inference_service.app import create_inference_app
 from inference_service.engine import LiveStreamInferencePipeline
 from inference_service.severity import PRELIMINARY_DISCLAIMER, assess_preliminary_severity
 from inference_service.tracker import DefectTracker
@@ -47,3 +51,32 @@ def test_inference_pipeline_single_frame_processing():
     pipe = LiveStreamInferencePipeline(stream_url="http://127.0.0.1:9999/cam_feed", predictor=None)
     res = pipe.process_single_jpeg(buf.tobytes(), fps=12.5)
     assert "annotated_jpeg" in res and len(res["annotated_jpeg"]) > 0
+
+
+def test_inference_service_predict_and_api_key_guard(tmp_path):
+    settings = AppSettings(
+        APP_ENV="test",
+        STORAGE_ROOT=tmp_path / "ssd",
+        STORAGE_WARN_FREE_GB=0.01,
+        STORAGE_MIN_FREE_GB=0.001,
+        DATABASE_URL=f"sqlite:///{(tmp_path / 'ssd' / 'db' / 'test.db').as_posix()}",
+        JWT_SECRET_KEY="test-secret-key-at-least-32-chars-long",
+        INFERENCE_API_KEY="unit-test-infer-key",
+    )
+    app = create_inference_app(settings_override=settings)
+    client = TestClient(app)
+    img = np.zeros((160, 200, 3), dtype=np.uint8)
+    _, buf = cv2.imencode(".jpg", img)
+
+    # Missing key rejected
+    r_unauth = client.post("/predict", files={"file": ("f.jpg", buf.tobytes(), "image/jpeg")})
+    assert r_unauth.status_code == 401
+
+    # Valid key succeeds
+    r_ok = client.post(
+        "/predict",
+        files={"file": ("f.jpg", buf.tobytes(), "image/jpeg")},
+        headers={"X-Inference-Key": "unit-test-infer-key"},
+    )
+    assert r_ok.status_code == 200
+    assert "annotated_jpeg_b64" in r_ok.json()

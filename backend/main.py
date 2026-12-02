@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -50,6 +51,7 @@ from backend.security import (
     verify_password,
 )
 from config.settings import AppSettings, get_settings
+from inference_service.engine import LiveStreamInferencePipeline, ModelPredictor
 from inference_service.severity import PRELIMINARY_DISCLAIMER
 from ml.hardware import detect_compute_profile
 from nlp_rag.assistant import InspectionRAGAssistant
@@ -489,6 +491,104 @@ def create_app(settings_override: Optional[AppSettings] = None) -> FastAPI:
         db.commit()
         db.refresh(rec)
         return {"id": rec.id, "tracking_id": rec.tracking_id}
+
+    @app.post("/api/v1/inspections/{session_code}/analyze-frame")
+    async def analyze_inspection_frame(
+        session_code: str,
+        file: UploadFile = File(...),
+        db: Session = Depends(get_db),
+        claims: Dict[str, Any] = Depends(require_inspector),
+    ):
+        """Run live defect detection on a captured blade frame and persist results + evidence."""
+        sess = db.query(InspectionSession).filter(InspectionSession.session_code == session_code).first()
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Inspection session not found.")
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty frame payload.")
+        storage.assert_ready_for_write()
+
+        frame_id = f"{session_code}_{uuid.uuid4().hex[:8]}"
+        raw_path = storage.path_for("inspections/images") / f"{frame_id}.jpg"
+        ann_path = storage.path_for("inspections/annotated") / f"{frame_id}_ann.jpg"
+        raw_path.write_bytes(raw_bytes)
+
+        infer_res: Optional[Dict[str, Any]] = None
+        if settings.INFERENCE_SERVICE_URL and "<" not in settings.INFERENCE_SERVICE_URL:
+            try:
+                headers = {"X-Inference-Key": settings.INFERENCE_API_KEY} if settings.INFERENCE_API_KEY else {}
+                r = requests.post(
+                    f"{settings.INFERENCE_SERVICE_URL.rstrip('/')}/predict",
+                    files={"file": (file.filename or "frame.jpg", raw_bytes, "image/jpeg")},
+                    headers=headers,
+                    timeout=10.0,
+                )
+                if r.status_code < 400:
+                    infer_res = r.json()
+            except Exception:
+                infer_res = None
+
+        if infer_res is None:
+            # Fallback to local ModelPredictor using active model in DB or settings
+            active_m = db.query(ModelVersionRecord).filter(ModelVersionRecord.is_active == True).first()
+            w_path = Path(active_m.weights_path) if active_m else (Path(settings.ACTIVE_MODEL_WEIGHTS) if settings.ACTIVE_MODEL_WEIGHTS else None)
+            if not w_path or not w_path.is_file():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Neither external inference service nor local active model weights are available.",
+                )
+            local_pred = getattr(app.state, "_local_predictor", None)
+            if local_pred is None or str(local_pred.weights_path) != str(w_path):
+                local_pred = ModelPredictor(
+                    weights_path=w_path,
+                    conf_threshold=settings.INFERENCE_CONFIDENCE_THRESHOLD,
+                    requested_device=settings.COMPUTE_DEVICE,
+                )
+                app.state._local_predictor = local_pred
+                app.state._local_pipeline = LiveStreamInferencePipeline(stream_url="", predictor=local_pred)
+            res_local = app.state._local_pipeline.process_single_jpeg(raw_bytes, fps=0.0)
+            infer_res = {
+                "model_version": local_pred.model_version,
+                "detections": res_local["detections"],
+                "inference_latency_ms": res_local["inference_latency_ms"],
+                "annotated_jpeg_b64": base64.b64encode(res_local["annotated_jpeg"]).decode("ascii"),
+            }
+
+        ann_bytes = base64.b64decode(infer_res["annotated_jpeg_b64"]) if infer_res.get("annotated_jpeg_b64") else raw_bytes
+        ann_path.write_bytes(ann_bytes)
+
+        saved_defects = []
+        for det in infer_res.get("detections", []):
+            sev_val = det.get("preliminary_severity", "Low")
+            rec = DefectRecord(
+                session_id=sess.id,
+                tracking_id=det.get("tracking_id", f"TRK-{uuid.uuid4().hex[:4].upper()}"),
+                category=det["class_name"],
+                confidence=float(det["confidence"]),
+                preliminary_severity=sev_val,
+                requires_expert_review=bool(det.get("requires_expert_review", True)),
+                bbox_json=det.get("bbox_xyxy", []),
+                area_ratio=float(det.get("area_ratio", 0.0)),
+                observation_count=int(det.get("observation_count", 1)),
+                raw_image_path=str(raw_path),
+                annotated_image_path=str(ann_path),
+                model_version=str(infer_res.get("model_version") or sess.model_version),
+            )
+            if sev_val in ("High", "Critical"):
+                sess.review_status = "expert_review_required"
+            db.add(rec)
+            saved_defects.append(det)
+        db.commit()
+        record_audit_log(db, actor=claims["sub"], action="analyze_frame", resource=session_code, details={"detections": len(saved_defects)})
+        return {
+            "session_code": session_code,
+            "model_version": infer_res.get("model_version"),
+            "inference_latency_ms": infer_res.get("inference_latency_ms"),
+            "detections_saved": len(saved_defects),
+            "detections": saved_defects,
+            "raw_image_path": str(raw_path),
+            "annotated_image_path": str(ann_path),
+        }
 
     @app.get("/api/v1/inspections/compare/{code_a}/{code_b}")
     def compare_inspections(code_a: str, code_b: str, db: Session = Depends(get_db)):

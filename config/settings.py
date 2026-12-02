@@ -17,8 +17,8 @@ class ConfigurationError(RuntimeError):
 
 def _find_env_file() -> Optional[str]:
     explicit = os.environ.get("WTI_ENV_FILE")
-    if explicit and Path(explicit).is_file():
-        return explicit
+    if explicit is not None:
+        return explicit if Path(explicit).is_file() else None
     cwd_env = Path.cwd() / ".env"
     if cwd_env.is_file():
         return str(cwd_env)
@@ -180,7 +180,7 @@ class AppSettings(BaseSettings):
 def load_settings(strict: bool = True) -> AppSettings:
     """Load and validate application settings, raising a clear error if invalid."""
     try:
-        return AppSettings()
+        return AppSettings(_env_file=_find_env_file())
     except Exception as exc:
         if strict:
             raise ConfigurationError(

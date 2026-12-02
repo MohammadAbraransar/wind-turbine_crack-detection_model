@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -13,14 +15,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
-from datasets.preprocess import grouped_leakage_free_split
+from datasets.preprocess import grouped_leakage_free_split, tile_high_res_records
 from datasets.taxonomy import CANONICAL_CLASSES
 from ml.dataset_loader import (
     WindBladeInspectionDataset,
     detection_collate_fn,
-    discover_yolo_samples,
+    discover_all_samples,
 )
 from ml.hardware import detect_compute_profile
 from ml.models import NUM_DETECTION_CLASSES, create_model
@@ -35,14 +37,33 @@ def set_deterministic_seed(seed: int) -> None:
 
 
 def _segmentation_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    """Combined Cross-Entropy + Soft Dice loss for thin crack segmentation."""
-    ce = F.cross_entropy(logits, targets)
-    probs = F.softmax(logits, dim=1)
-    one_hot = F.one_hot(targets, num_classes=logits.shape[1]).permute(0, 3, 1, 2).float()
-    intersection = (probs * one_hot).sum(dim=(0, 2, 3))
-    union = (probs + one_hot).sum(dim=(0, 2, 3))
-    dice_loss = 1.0 - ((2.0 * intersection + 1e-6) / (union + 1e-6)).mean()
-    return 0.5 * ce + 0.5 * dice_loss
+    """Foreground-weighted Focal Cross-Entropy + Foreground Soft Dice for thin interior cracks."""
+    num_cls = logits.shape[1]
+    cls_weights = torch.ones(num_cls, device=logits.device, dtype=logits.dtype)
+    cls_weights[0] = 0.25  # Background down-weighted so thin cracks are not drowned out
+    if num_cls > 1:
+        cls_weights[1:] = 2.5
+        cls_weights[1] = 3.5  # Extra weight on canonical class 0 ('crack')
+
+    log_probs = F.log_softmax(logits, dim=1)
+    ce_per_px = F.nll_loss(log_probs, targets, weight=cls_weights, reduction="none")
+    pt = torch.exp(-F.nll_loss(log_probs, targets, reduction="none"))
+    focal_ce = (((1.0 - pt) ** 2.0) * ce_per_px).mean()
+
+    probs = torch.softmax(logits, dim=1)
+    one_hot = F.one_hot(targets, num_classes=num_cls).permute(0, 3, 1, 2).float()
+    # Compute Soft Dice over foreground classes present in batch (skip background channel 0)
+    fg_probs = probs[:, 1:]
+    fg_targets = one_hot[:, 1:]
+    intersection = (fg_probs * fg_targets).sum(dim=(0, 2, 3))
+    union = (fg_probs + fg_targets).sum(dim=(0, 2, 3))
+    present = fg_targets.sum(dim=(0, 2, 3)) > 0
+    if present.any():
+        dice_per_cls = (2.0 * intersection[present] + 1e-6) / (union[present] + 1e-6)
+        dice_loss = 1.0 - dice_per_cls.mean()
+    else:
+        dice_loss = 1.0 - ((2.0 * intersection + 1e-6) / (union + 1e-6)).mean()
+    return 0.45 * focal_ce + 0.55 * dice_loss
 
 
 def train_model(
@@ -61,6 +82,9 @@ def train_model(
     max_samples: Optional[int] = None,
     resume_checkpoint: Optional[Path] = None,
     model_version: Optional[str] = None,
+    tile_high_res: bool = True,
+    tile_size: Optional[int] = None,
+    grad_accum_steps: int = 1,
 ) -> Dict[str, Any]:
     """Train a brand-new wind turbine defect model from scratch with full experiment logging."""
     set_deterministic_seed(seed)
@@ -72,11 +96,35 @@ def train_model(
     )
     device = torch.device(profile.device_str)
 
-    all_samples = discover_yolo_samples(Path(dataset_root))
+    all_samples = discover_all_samples(Path(dataset_root))
     if not all_samples:
         raise RuntimeError(f"No annotated samples discovered under '{dataset_root}'.")
-    if max_samples is not None:
-        all_samples = all_samples[:max_samples]
+    if tile_high_res:
+        t_sz = tile_size or image_size
+        tiles_dir = Path(storage_root) / "datasets" / "processed" / f"tiles_{t_sz}"
+        all_samples = tile_high_res_records(
+            all_samples,
+            tiles_output_dir=tiles_dir,
+            tile_size=t_sz,
+            overlap=0.15,
+            seed=seed,
+        )
+
+    if max_samples is not None and len(all_samples) > max_samples:
+        # Stratified selection: preserve all rare-class samples (crack, erosion, scratches) first
+        rare_classes = {"crack", "delamination", "leading_edge_erosion", "trailing_edge_damage", "surface_scratches"}
+        rare_samples = [
+            s for s in all_samples if any(a["class_name"] in rare_classes for a in s.get("annotations", []))
+        ]
+        other_samples = [
+            s for s in all_samples if not any(a["class_name"] in rare_classes for a in s.get("annotations", []))
+        ]
+        rng_sel = random.Random(seed)
+        rng_sel.shuffle(rare_samples)
+        rng_sel.shuffle(other_samples)
+        keep_rare = rare_samples[:max_samples]
+        rem = max(0, max_samples - len(keep_rare))
+        all_samples = keep_rare + other_samples[:rem]
 
     split_res = grouped_leakage_free_split(all_samples, seed=seed)
     train_samples = split_res["splits"]["train"]
@@ -84,28 +132,48 @@ def train_model(
     test_samples = split_res["splits"]["test"] or val_samples
 
     mode = "segmentation" if architecture == "blade_crack_unet" else "detection"
-    train_ds = WindBladeInspectionDataset(train_samples, image_size=image_size, mode=mode)
-    val_ds = WindBladeInspectionDataset(val_samples, image_size=image_size, mode=mode)
+    train_ds = WindBladeInspectionDataset(train_samples, image_size=image_size, mode=mode, augment=True)
+    val_ds = WindBladeInspectionDataset(val_samples, image_size=image_size, mode=mode, augment=False)
 
     collate = None if mode == "segmentation" else detection_collate_fn
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=profile.recommended_batch_size,
-        shuffle=True,
-        num_workers=profile.recommended_num_workers,
-        collate_fn=collate,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=profile.recommended_batch_size,
-        shuffle=False,
-        num_workers=profile.recommended_num_workers,
-        collate_fn=collate,
-    )
+    loader_kwargs: Dict[str, Any] = {
+        "batch_size": profile.recommended_batch_size,
+        "num_workers": profile.recommended_num_workers,
+        "collate_fn": collate,
+        "pin_memory": (profile.backend == "cuda"),
+    }
+    if profile.recommended_num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+
+    # Class-balanced sampler so rare classes (e.g. hairline crack) are not drowned out
+    cls_counts: Counter[int] = Counter()
+    for s in train_samples:
+        for ann in s.get("annotations", []):
+            cls_counts[int(ann["class_id"])] += 1
+    if cls_counts:
+        max_c = max(cls_counts.values())
+        sample_weights = []
+        for s in train_samples:
+            anns = s.get("annotations", [])
+            if not anns:
+                sample_weights.append(1.0)
+            else:
+                w_best = max(min(20.0, (max_c / max(1, cls_counts[int(a["class_id"])])) ** 0.5) for a in anns)
+                sample_weights.append(float(w_best))
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_samples), replacement=True)
+        train_loader = DataLoader(train_ds, sampler=sampler, **loader_kwargs)
+    else:
+        train_loader = DataLoader(train_ds, shuffle=True, **loader_kwargs)
+    val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
+
+    # Auto gradient accumulation to maintain stable gradients on small batch sizes
+    eff_accum = max(1, grad_accum_steps)
+    if grad_accum_steps == 1 and profile.recommended_batch_size < 4:
+        eff_accum = max(1, 4 // profile.recommended_batch_size)
 
     model = create_model(architecture=architecture, image_size=image_size, num_classes=NUM_DETECTION_CLASSES).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=(profile.backend == "cuda" and profile.amp_enabled))
 
     version_tag = model_version or f"v1.0.0-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
@@ -140,11 +208,12 @@ def train_model(
         torch.cuda.reset_peak_memory_stats(device)
 
     for epoch in range(start_epoch, epochs):
+        ep_t0 = time.perf_counter()
         model.train()
         train_losses: List[float] = []
+        optimizer.zero_grad(set_to_none=True)
 
-        for batch in train_loader:
-            optimizer.zero_grad(set_to_none=True)
+        for step_idx, batch in enumerate(train_loader, start=1):
             with torch.amp.autocast(
                 device_type=profile.backend if profile.backend in ("cuda", "cpu") else "cpu",
                 enabled=(profile.backend == "cuda" and profile.amp_enabled),
@@ -162,11 +231,14 @@ def train_model(
                     loss_dict = model(imgs, targets)
                     loss = sum(loss_dict.values())
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-            scaler.step(optimizer)
-            scaler.update()
+            scaled_loss = loss / eff_accum
+            scaler.scale(scaled_loss).backward()
+            if step_idx % eff_accum == 0 or step_idx == len(train_loader):
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
             train_losses.append(float(loss.detach().cpu().item()))
 
         scheduler.step()
@@ -203,6 +275,7 @@ def train_model(
             "val_loss": round(avg_val, 5),
             "lr": round(optimizer.param_groups[0]["lr"], 7),
             "peak_vram_mb": peak_vram_mb,
+            "epoch_sec": round(time.perf_counter() - ep_t0, 2),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         history.append(rec)
@@ -272,6 +345,9 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--version", default=None)
+    parser.add_argument("--no-tile", action="store_true", help="Disable high-res tiling before training.")
+    parser.add_argument("--tile-size", type=int, default=None, help="Optional tile crop size (defaults to image_size).")
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
     args = parser.parse_args()
 
     meta = train_model(
@@ -288,6 +364,9 @@ def main() -> None:
         max_samples=args.max_samples,
         resume_checkpoint=Path(args.resume) if args.resume else None,
         model_version=args.version,
+        tile_high_res=not args.no_tile,
+        tile_size=args.tile_size,
+        grad_accum_steps=args.grad_accum_steps,
     )
     print(json.dumps(meta, indent=2))
 

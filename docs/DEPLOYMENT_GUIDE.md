@@ -34,12 +34,18 @@ chmod +x scripts/setup_gpu_machine.sh
 ./scripts/setup_gpu_machine.sh
 ```
 
-### Step B — Full Multi-GB Real-World Dataset Download & Validation (512 GB SSD)
+### Step B — Full 10+ GB Real-World Dataset Download & Validation (512 GB SSD)
 ```bash
 export PYTHONPATH=.
-# Downloads full DTU Nordtank Mendeley (~701 high-res images), ILIAD, DTU-annotations, and YOLO-WTB
-.venv/bin/python -m datasets.acquire --storage-root "$STORAGE_ROOT"
-.venv/bin/python -m datasets.validator_cli # or python -c "from datasets.validator import validate_dataset_directory; ..."
+# Downloads full DTU Nordtank Mendeley (~2.84 GB), YOLO-WTB (~2.57 GB), WTB Surfaces High-Res (~7.02 GB), ILIAD, and DTU-annotations
+.venv/bin/python -m datasets.acquire --storage-root "$STORAGE_ROOT" --sources iliad_wtb_damage dtu_nordtank_annotations dtu_nordtank_mendeley yolo_wtb_surface_mendeley wtb_surfaces_highres_mendeley --target-gb 10.0 --workers 8
+.venv/bin/python -c "from pathlib import Path; from datasets.validator import validate_dataset_directory; validate_dataset_directory(Path('$STORAGE_ROOT/datasets/raw'), Path('$STORAGE_ROOT/datasets/validation_report.json'))"
+```
+
+Or run the all-in-one production scale-up orchestrator (acquire + validate + tile + train + evaluate + export + register in DB):
+```bash
+export PYTHONPATH=.
+.venv/bin/python scripts/scale_up_pipeline.py --architecture blade_mask_rcnn --epochs 50 --image-size 640 --version v1.0.0-maskrcnn
 ```
 
 ### Step C — Train Brand-New Custom CV Models From Scratch (No Legacy Weights)

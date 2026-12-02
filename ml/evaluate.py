@@ -78,6 +78,8 @@ def evaluate_model(
     latencies_ms: List[float] = []
     seg_ious: List[float] = []
     seg_dices: List[float] = []
+    frame_correct = 0
+    frame_total = 0
 
     # Per-class prediction records for AP calculation
     iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
@@ -106,11 +108,19 @@ def evaluate_model(
                     if union > 0:
                         seg_ious.append(float(inter / union))
                         seg_dices.append(float((2 * inter) / (p_c.sum() + g_c.sum())))
-                # Confusion matrix at pixel sub-sample
-                for g_val, p_val in zip(gt_mask.flatten()[::64], pred_mask.flatten()[::64]):
-                    gi = int(g_val - 1) if g_val > 0 else num_fg
-                    pi = int(p_val - 1) if p_val > 0 else num_fg
-                    conf_matrix[gi, pi] += 1
+                # Vectorized pixel confusion matrix (remapped: class 1..num_fg -> 0..num_fg-1, 0(bg) -> num_fg)
+                gi = np.where(gt_mask > 0, gt_mask - 1, num_fg).ravel()
+                pi = np.where(pred_mask > 0, pred_mask - 1, num_fg).ravel()
+                n_cls_cm = num_fg + 1
+                conf_matrix += np.bincount(gi * n_cls_cm + pi, minlength=n_cls_cm * n_cls_cm).reshape(n_cls_cm, n_cls_cm)
+
+                # Frame-level defect presence agreement (excluding healthy_surface class 7)
+                healthy_id = CANONICAL_CLASSES.index("healthy_surface") + 1 if "healthy_surface" in CANONICAL_CLASSES else -1
+                gt_has_def = bool(((gt_mask > 0) & (gt_mask != healthy_id)).any())
+                pred_has_def = bool(((pred_mask > 0) & (pred_mask != healthy_id)).sum() >= 16)
+                frame_total += 1
+                if gt_has_def == pred_has_def:
+                    frame_correct += 1
             else:
                 out = model([img_t.to(device)])[0]
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
@@ -128,29 +138,45 @@ def evaluate_model(
                 p_boxes, p_scores, p_labels = p_boxes[keep], p_scores[keep], p_labels[keep]
 
                 matched_gt = set()
-                for pb, ps, pl in zip(p_boxes, p_scores, p_labels):
+                # Sort predictions by confidence descending for greedy COCO/VOC matching
+                order = np.argsort(-p_scores)
+                for p_idx in order:
+                    pb, ps, pl = p_boxes[p_idx], p_scores[p_idx], int(p_labels[p_idx])
                     if not (0 <= pl < num_fg):
                         continue
-                    best_iou = 0.0
-                    best_g = -1
+                    # First look for unmatched same-class GT box; fallback to any unmatched GT for confusion matrix
+                    best_same_iou = 0.0
+                    best_same_g = -1
+                    best_any_iou = 0.0
+                    best_any_g = -1
                     for gi, (gb, gl) in enumerate(zip(gt_boxes, gt_labels)):
                         if gi in matched_gt:
                             continue
                         iou = _box_iou(pb, gb)
-                        if iou > best_iou:
-                            best_iou = iou
-                            best_g = gi
-                    if best_g >= 0 and best_iou >= 0.5:
-                        matched_gt.add(best_g)
-                        gl = int(gt_labels[best_g])
-                        conf_matrix[gl, int(pl)] += 1
-                        is_tp = (gl == int(pl))
-                    else:
-                        conf_matrix[num_fg, int(pl)] += 1  # FP on background
+                        if iou > best_any_iou:
+                            best_any_iou = iou
+                            best_any_g = gi
+                        if int(gl) == pl and iou > best_same_iou:
+                            best_same_iou = iou
+                            best_same_g = gi
+                    if best_same_g >= 0 and best_same_iou >= 0.5:
+                        matched_gt.add(best_same_g)
+                        conf_matrix[pl, pl] += 1
+                        is_tp = True
+                        matched_iou = best_same_iou
+                    elif best_any_g >= 0 and best_any_iou >= 0.5:
+                        matched_gt.add(best_any_g)
+                        gl = int(gt_labels[best_any_g])
+                        conf_matrix[gl, pl] += 1
                         is_tp = False
+                        matched_iou = 0.0
+                    else:
+                        conf_matrix[num_fg, pl] += 1  # FP on background
+                        is_tp = False
+                        matched_iou = 0.0
 
-                    preds_by_class[int(pl)].append(
-                        {"score": float(ps), "tp50": is_tp, "iou": best_iou if is_tp else 0.0}
+                    preds_by_class[pl].append(
+                        {"score": float(ps), "tp50": is_tp, "iou": matched_iou}
                     )
 
                 for gi, gl in enumerate(gt_labels):
@@ -249,6 +275,10 @@ def evaluate_model(
     fig.savefig(cm_path, dpi=150)
     plt.close(fig)
 
+    cm_total = int(conf_matrix.sum())
+    overall_accuracy = (float(np.trace(conf_matrix)) / cm_total) if cm_total > 0 else 0.0
+    frame_accuracy = (frame_correct / frame_total) if frame_total > 0 else None
+
     report = {
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "model_version": ckpt.get("version"),
@@ -256,6 +286,8 @@ def evaluate_model(
         "device": profile.device_str,
         "test_image_count": len(ds),
         "confidence_threshold": conf_threshold,
+        "overall_accuracy": round(overall_accuracy, 4),
+        "frame_detection_accuracy": round(frame_accuracy, 4) if frame_accuracy is not None else None,
         "precision": round(macro_prec, 4),
         "recall": round(macro_rec, 4),
         "f1_score": round(macro_f1, 4),

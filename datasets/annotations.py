@@ -94,6 +94,111 @@ def parse_cvat_xml(xml_path: Path) -> Dict[str, Any]:
     }
 
 
+def parse_voc_xml(xml_path: Path) -> Dict[str, Any]:
+    """Parse a Pascal VOC XML annotation file into canonical unified records."""
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    filename = (root.findtext("filename") or xml_path.with_suffix(".jpg").name).strip()
+    size_el = root.find("size")
+    width = int(float(size_el.findtext("width", "0"))) if size_el is not None else 0
+    height = int(float(size_el.findtext("height", "0"))) if size_el is not None else 0
+
+    annotations: List[Dict[str, Any]] = []
+    unmapped_labels: Counter[str] = Counter()
+    quality_issues: List[Dict[str, Any]] = []
+
+    for obj in root.findall("object"):
+        raw_lbl = (obj.findtext("name") or "").strip()
+        canon = normalize_label(raw_lbl)
+        if canon is None:
+            unmapped_labels[raw_lbl] += 1
+            quality_issues.append({"image": filename, "issue": f"unmapped_label:{raw_lbl}"})
+            continue
+        box = obj.find("bndbox")
+        if box is None:
+            continue
+        xtl = float(box.findtext("xmin", "0"))
+        ytl = float(box.findtext("ymin", "0"))
+        xbr = float(box.findtext("xmax", "0"))
+        ybr = float(box.findtext("ymax", "0"))
+        if xbr <= xtl or ybr <= ytl:
+            quality_issues.append({"image": filename, "issue": "degenerate_box"})
+            continue
+        annotations.append(
+            {
+                "type": "bbox",
+                "class_name": canon,
+                "class_id": CLASS_TO_ID[canon],
+                "bbox_xyxy": [xtl, ytl, xbr, ybr],
+            }
+        )
+
+    return {
+        "format": "pascal_voc",
+        "images": [{"file_name": filename, "width": width, "height": height, "annotations": annotations}],
+        "unmapped_labels": dict(unmapped_labels),
+        "quality_issues": quality_issues,
+    }
+
+
+def parse_coco_json(coco_path: Path) -> Dict[str, Any]:
+    """Parse a COCO JSON annotation file into canonical unified records."""
+    payload = json.loads(Path(coco_path).read_text(encoding="utf-8"))
+    cat_map: Dict[int, str] = {}
+    unmapped_labels: Counter[str] = Counter()
+    for cat in payload.get("categories", []):
+        raw_name = str(cat.get("name", ""))
+        canon = normalize_label(raw_name)
+        if canon is None:
+            unmapped_labels[raw_name] += 1
+        else:
+            cat_map[int(cat["id"])] = canon
+
+    anns_by_img: Dict[int, List[Dict[str, Any]]] = {}
+    quality_issues: List[Dict[str, Any]] = []
+    for ann in payload.get("annotations", []):
+        cid_raw = int(ann["category_id"])
+        canon = cat_map.get(cid_raw)
+        if canon is None:
+            continue
+        bx, by, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
+        if bw <= 0 or bh <= 0:
+            quality_issues.append({"image_id": ann.get("image_id"), "issue": "degenerate_box"})
+            continue
+        rec_ann: Dict[str, Any] = {
+            "type": "bbox",
+            "class_name": canon,
+            "class_id": CLASS_TO_ID[canon],
+            "bbox_xyxy": [bx, by, bx + bw, by + bh],
+        }
+        seg = ann.get("segmentation")
+        if isinstance(seg, list) and seg and isinstance(seg[0], list) and len(seg[0]) >= 6:
+            pts = [[float(seg[0][i]), float(seg[0][i + 1])] for i in range(0, len(seg[0]), 2)]
+            rec_ann["type"] = "polygon"
+            rec_ann["polygon"] = pts
+        anns_by_img.setdefault(int(ann["image_id"]), []).append(rec_ann)
+
+    images = []
+    for im in payload.get("images", []):
+        iid = int(im["id"])
+        images.append(
+            {
+                "file_name": str(im.get("file_name", "")),
+                "width": int(im.get("width", 0)),
+                "height": int(im.get("height", 0)),
+                "group_id": im.get("group_id"),
+                "annotations": anns_by_img.get(iid, []),
+            }
+        )
+
+    return {
+        "format": "coco_json",
+        "images": images,
+        "unmapped_labels": dict(unmapped_labels),
+        "quality_issues": quality_issues,
+    }
+
+
 def export_to_coco_json(unified_records: List[Dict[str, Any]], out_path: Path) -> Dict[str, Any]:
     """Export canonical annotation records to COCO JSON format (supports bboxes + masks)."""
     categories = [

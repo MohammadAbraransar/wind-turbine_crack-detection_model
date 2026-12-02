@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from datasets.annotations import export_to_coco_json, export_to_yolo_labels, parse_cvat_xml
-from datasets.preprocess import grouped_leakage_free_split
+from datasets.annotations import export_to_coco_json, export_to_yolo_labels, parse_coco_json, parse_cvat_xml, parse_voc_xml
+from datasets.preprocess import grouped_leakage_free_split, tile_high_res_records
 from datasets.taxonomy import normalize_label
 from datasets.validator import validate_dataset_directory
 
@@ -73,3 +73,38 @@ def test_cvat_to_coco_and_yolo_and_grouped_split(tmp_path):
     assert len(train_groups & val_groups) == 0
     assert len(train_groups & test_groups) == 0
     assert len(val_groups & test_groups) == 0
+
+
+def test_voc_coco_parsers_and_high_res_tiling(tmp_path):
+    voc_xml = tmp_path / "sample.xml"
+    voc_xml.write_text(
+        """<annotation>
+  <filename>drone_5k.jpg</filename>
+  <size><width>1600</width><height>1200</height></size>
+  <object><name>crack</name><bndbox><xmin>100</xmin><ymin>100</ymin><xmax>220</xmax><ymax>260</ymax></bndbox></object>
+</annotation>""",
+        encoding="utf-8",
+    )
+    voc_parsed = parse_voc_xml(voc_xml)
+    assert len(voc_parsed["images"][0]["annotations"]) == 1
+
+    coco_path = tmp_path / "coco_sample.json"
+    export_to_coco_json(voc_parsed["images"], coco_path)
+    coco_back = parse_coco_json(coco_path)
+    assert len(coco_back["images"][0]["annotations"]) == 1
+
+    hi_img = tmp_path / "drone_5k.jpg"
+    Image.fromarray(np.full((1200, 1600, 3), 130, dtype=np.uint8)).save(hi_img)
+    rec = {
+        "file_name": "drone_5k.jpg",
+        "image_path": str(hi_img),
+        "width": 1600,
+        "height": 1200,
+        "group_id": "nordtank_01",
+        "source_type": "real_drone_inspection",
+        "annotations": voc_parsed["images"][0]["annotations"],
+    }
+    tiles = tile_high_res_records([rec], tiles_output_dir=tmp_path / "tiles", tile_size=640, overlap=0.15)
+    assert len(tiles) >= 1
+    assert all(t["group_id"] == "nordtank_01" for t in tiles)
+    assert any(len(t["annotations"]) == 1 for t in tiles)

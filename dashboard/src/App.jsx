@@ -45,6 +45,8 @@ export default function App() {
   const [chatInput, setChatInput] = useState('')
   const [chatHistory, setChatHistory] = useState([])
   const [chatBusy, setChatBusy] = useState(false)
+  const [frameBusy, setFrameBusy] = useState(false)
+  const [frameResult, setFrameResult] = useState(null)
 
   const refreshAll = async () => {
     try {
@@ -141,6 +143,28 @@ export default function App() {
       window.open(`${API_BASE}${res.download_url}`, '_blank')
     } catch (err) {
       setErrorBanner(err.message)
+    }
+  }
+
+  const handleAnalyzeFrame = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file || !selectedSession) return
+    setFrameBusy(true)
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      const res = await apiFetch(`/api/v1/inspections/${selectedSession.session_code}/analyze-frame`, {
+        method: 'POST',
+        body: fd,
+      }, token)
+      setFrameResult(res)
+      const detail = await apiFetch(`/api/v1/inspections/${selectedSession.session_code}`)
+      setSelectedSession(detail)
+      await refreshAll()
+    } catch (err) {
+      setErrorBanner(err.message)
+    } finally {
+      setFrameBusy(false)
     }
   }
 
@@ -355,6 +379,19 @@ export default function App() {
                     <button key={d} className="btn" onClick={() => handleGimbal(d)}>{d}</button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            <div className="card" style={{ marginTop: 16 }}>
+              <h3 style={{ marginBottom: 10 }}>Frame-Level AI Crack Inspection ({selectedSession ? `Active: ${selectedSession.session_code}` : 'Start/Select a Session First'})</h3>
+              <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+                <input type="file" accept="image/*" disabled={!selectedSession || frameBusy || !token} onChange={handleAnalyzeFrame} />
+                {frameBusy && <span style={{ fontSize: 12, color: 'var(--accent)' }}>Running model inference...</span>}
+                {frameResult && (
+                  <span style={{ fontSize: 12 }}>
+                    Saved {frameResult.detections_saved} detection(s) in {frameResult.inference_latency_ms} ms ({frameResult.model_version})
+                  </span>
+                )}
               </div>
             </div>
           </>
